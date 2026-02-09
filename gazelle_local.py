@@ -293,7 +293,7 @@ def process_video(video_path, model, transform, device, bbox=None, stride=1):
 
 
 def process_realtime_camera(
-    model, transform, device, bbox=None, target_fps=5
+    model, transform, device, bbox=None
 ):
     """リアルタイムカメラで視線推定を行う関数"""
     # camera モードでのみ必要な依存を遅延 import
@@ -317,7 +317,6 @@ def process_realtime_camera(
         return
 
     print("\nリアルタイムカメラモードを開始します...")
-    print(f"目標FPS: {target_fps}")
     print("終了するには 'q' キーを押してください")
 
     # カメラの初期化
@@ -335,10 +334,6 @@ def process_realtime_camera(
     fps_display = 0
     start_time = time.time()
 
-    # FPS制御用
-    frame_interval = 1.0 / target_fps
-    last_process_time = 0
-
     try:
         while True:
             ret, frame = cap.read()
@@ -347,55 +342,48 @@ def process_realtime_camera(
                 break
 
             current_time = time.time()
+            # BGRからRGBに変換
+            frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            pil_image = Image.fromarray(frame_rgb)
 
-            # FPS制御: 指定された間隔でのみ処理
-            if current_time - last_process_time >= frame_interval:
-                # BGRからRGBに変換
-                frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                pil_image = Image.fromarray(frame_rgb)
+            # 視線推定を実行
+            viz, inout_prob = process_single_image(
+                pil_image,
+                model,
+                transform,
+                device,
+                bbox,
+            )
 
-                # 視線推定を実行
-                viz, inout_prob = process_single_image(
-                    pil_image,
-                    model,
-                    transform,
-                    device,
-                    bbox,
-                )
+            # PIL ImageをOpenCV形式に変換
+            viz_np = np.array(viz)
+            viz_bgr = cv2.cvtColor(viz_np, cv2.COLOR_RGB2BGR)
 
-                # PIL ImageをOpenCV形式に変換
-                viz_np = np.array(viz)
-                viz_bgr = cv2.cvtColor(viz_np, cv2.COLOR_RGB2BGR)
+            # FPS表示とテキスト情報を追加
+            if current_time - start_time > 1.0:
+                fps_display = frame_count / (current_time - start_time)
+                frame_count = 0
+                start_time = current_time
 
-                # FPS表示とテキスト情報を追加
-                if current_time - start_time > 1.0:
-                    fps_display = frame_count / (current_time - start_time)
-                    frame_count = 0
-                    start_time = current_time
+            # 情報をオーバーレイ
+            cv2.putText(
+                viz_bgr, f'FPS: {fps_display:.1f}', (10, 30),
+                cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 0), 2
+            )
+            cv2.putText(
+                viz_bgr, f'In-frame: {inout_prob:.2%}', (10, 70),
+                cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 0), 2
+            )
+            cv2.putText(
+                viz_bgr, "Press 'q' to quit",
+                (10, viz_bgr.shape[0] - 20),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2
+            )
 
-                # 情報をオーバーレイ
-                cv2.putText(
-                    viz_bgr, f'FPS: {fps_display:.1f}', (10, 30),
-                    cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 0), 2
-                )
-                cv2.putText(
-                    viz_bgr, f'In-frame: {inout_prob:.2%}', (10, 70),
-                    cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 0), 2
-                )
-                cv2.putText(
-                    viz_bgr, "Press 'q' to quit",
-                    (10, viz_bgr.shape[0] - 20),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2
-                )
+            # 結果を表示
+            cv2.imshow('Gazelle Real-time Gaze Estimation', viz_bgr)
 
-                # 結果を表示
-                cv2.imshow('Gazelle Real-time Gaze Estimation', viz_bgr)
-
-                frame_count += 1
-                last_process_time = current_time
-            else:
-                # 処理をスキップして元のフレームを表示
-                cv2.imshow('Gazelle Real-time Gaze Estimation', frame)
+            frame_count += 1
 
             # 'q'キーで終了
             if cv2.waitKey(1) & 0xFF == ord('q'):
@@ -406,6 +394,43 @@ def process_realtime_camera(
         cap.release()
         cv2.destroyAllWindows()
         print("\nカメラモードを終了しました")
+
+
+def resolve_torch_device(device_arg):
+    """CLI引数に応じて利用デバイスを決定する。"""
+    device_arg = device_arg.lower()
+    has_mps_backend = hasattr(torch.backends, "mps")
+    mps_is_built = has_mps_backend and torch.backends.mps.is_built()
+    mps_is_available = has_mps_backend and torch.backends.mps.is_available()
+    cuda_is_available = torch.cuda.is_available()
+
+    if device_arg == "auto":
+        if cuda_is_available:
+            return "cuda"
+        if mps_is_available:
+            return "mps"
+        return "cpu"
+
+    if device_arg == "cuda":
+        if not cuda_is_available:
+            raise RuntimeError("cuda を指定しましたが、この環境では利用できません。")
+        return "cuda"
+
+    if device_arg == "mps":
+        if not has_mps_backend or not mps_is_built:
+            raise RuntimeError(
+                "mps を指定しましたが、現在の PyTorch は MPS バックエンド非対応です。"
+            )
+        if not mps_is_available:
+            raise RuntimeError(
+                "mps を指定しましたが、この環境では MPS デバイスを利用できません。"
+            )
+        return "mps"
+
+    if device_arg == "cpu":
+        return "cpu"
+
+    raise RuntimeError(f"未対応のデバイス指定です: {device_arg}")
 
 
 def main():
@@ -423,16 +448,17 @@ def main():
         help='入力ファイルのパス (image/gif/videoモードの場合)'
     )
     parser.add_argument(
-        '--fps', type=int, default=5,
-        help='カメラモードでの目標FPS (デフォルト: 5)'
-    )
-    parser.add_argument(
         '--video_stride', type=int, default=1,
         help='動画モードで何フレームごとに推論するか (デフォルト: 1=全フレーム)'
     )
     parser.add_argument(
         '--select_bbox', action='store_true',
         help='最初のフレーム/画像上で対話的にbboxを選択して処理する'
+    )
+    parser.add_argument(
+        '--device', type=str, default='auto',
+        choices=['auto', 'cuda', 'mps', 'cpu'],
+        help='推論デバイス: auto/cuda/mps/cpu (デフォルト: auto)'
     )
 
     args = parser.parse_args()
@@ -441,8 +467,12 @@ def main():
     bbox = None
 
     # デバイスの設定
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    print(f"使用デバイス: {device}")
+    try:
+        device = resolve_torch_device(args.device)
+    except RuntimeError as e:
+        print(f"エラー: {e}")
+        return
+    print(f"使用デバイス: {device} (指定: {args.device})")
 
     # モデルの読み込み
     print("モデルを読み込んでいます...")
@@ -468,7 +498,6 @@ def main():
             transform,
             device,
             bbox,
-            target_fps=args.fps,
         )
 
     else:  # args.mode in {'image', 'gif', 'video'}

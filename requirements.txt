@@ -6,3 +6,7 @@ torchvision
 matplotlib
 timm
 scikit-learn
+insightface
+onnxruntime
+
+sounddevice

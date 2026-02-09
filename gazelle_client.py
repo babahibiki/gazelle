@@ -256,9 +256,9 @@ def process_video(client, video_path, bbox=None, output_path=None, stride=1, vis
     return output_path
 
 
-def process_camera(client, bbox=None, target_fps=5, visualize=False):
+def process_camera(client, bbox=None, visualize=False):
     """リアルタイムカメラ処理"""
-    print(f"\nカメラモード (目標FPS: {target_fps})")
+    print("\nカメラモード")
     print("終了: 'q'キー")
     
     cap = cv2.VideoCapture(0)
@@ -270,9 +270,7 @@ def process_camera(client, bbox=None, target_fps=5, visualize=False):
     cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
     
     bboxes = [bbox] if bbox else None
-    frame_interval = 1.0 / target_fps
-    last_process_time = 0
-    frame_count = 0
+    success_count = 0
     fps_display = 0
     start_time = time.time()
     
@@ -282,42 +280,44 @@ def process_camera(client, bbox=None, target_fps=5, visualize=False):
             if not ret:
                 break
             
+            result = client.send_frame(frame, bboxes=bboxes, return_heatmap=visualize)
+            if not result:
+                if cv2.waitKey(1) & 0xFF == ord('q'):
+                    break
+                continue
+
+            orig_h, orig_w = frame.shape[:2]
+            if visualize and "results" in result and len(result["results"]) > 0:
+                res = result["results"][0]
+                if "heatmap" in res:
+                    frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                    pil_image = Image.fromarray(frame_rgb)
+                    heatmap = torch.from_numpy(res["heatmap"])
+                    viz = visualize_heatmap(pil_image, heatmap, bbox=res.get("bbox", bbox))
+                    frame = cv2.cvtColor(np.array(viz), cv2.COLOR_RGB2BGR)
+                    if frame.shape[1] != orig_w or frame.shape[0] != orig_h:
+                        frame = cv2.resize(frame, (orig_w, orig_h))
+
+            gaze_x = result.get("gaze_x", 0.5)
+            gaze_y = result.get("gaze_y", 0.5)
+            inout_prob = result.get("inout_prob", 0.0)
+            h, w = frame.shape[:2]
+            gaze_px = int(gaze_x * w)
+            gaze_py = int(gaze_y * h)
+            cv2.circle(frame, (gaze_px, gaze_py), 15, (0, 0, 255), -1)
+            cv2.circle(frame, (gaze_px, gaze_py), 20, (0, 255, 0), 3)
+            cv2.putText(frame, f'In-frame: {inout_prob:.2%}', (10, 30),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
+
             current_time = time.time()
-            
-            if current_time - last_process_time >= frame_interval:
-                result = client.send_frame(frame, bboxes=bboxes, return_heatmap=visualize)
-                
-                if result:
-                    if visualize and "results" in result and len(result["results"]) > 0:
-                        res = result["results"][0]
-                        if "heatmap" in res:
-                            frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                            pil_image = Image.fromarray(frame_rgb)
-                            heatmap = torch.from_numpy(res["heatmap"])
-                            viz = visualize_heatmap(pil_image, heatmap, bbox=res.get("bbox", bbox))
-                            frame = cv2.cvtColor(np.array(viz), cv2.COLOR_RGB2BGR)
-                    else:
-                        gaze_x = result["gaze_x"]
-                        gaze_y = result["gaze_y"]
-                        inout_prob = result["inout_prob"]
-                        h, w = frame.shape[:2]
-                        gaze_px = int(gaze_x * w)
-                        gaze_py = int(gaze_y * h)
-                        cv2.circle(frame, (gaze_px, gaze_py), 15, (0, 0, 255), -1)
-                        cv2.circle(frame, (gaze_px, gaze_py), 20, (0, 255, 0), 3)
-                        cv2.putText(frame, f'In-frame: {inout_prob:.2%}', (10, 30),
-                                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
-                
-                if current_time - start_time > 1.0:
-                    fps_display = frame_count / (current_time - start_time)
-                    frame_count = 0
-                    start_time = current_time
-                
-                cv2.putText(frame, f'FPS: {fps_display:.1f}', (10, frame.shape[0] - 10),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
-                
-                frame_count += 1
-                last_process_time = current_time
+            success_count += 1
+            if current_time - start_time > 1.0:
+                fps_display = success_count / (current_time - start_time)
+                success_count = 0
+                start_time = current_time
+
+            cv2.putText(frame, f'FPS: {fps_display:.1f}', (10, frame.shape[0] - 10),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
             
             cv2.imshow('GazeLLE Client', frame)
             if cv2.waitKey(1) & 0xFF == ord('q'):
@@ -344,8 +344,6 @@ def main():
                         help='対話的にbboxを選択')
     parser.add_argument('--stride', type=int, default=1,
                         help='動画の処理間隔')
-    parser.add_argument('--fps', type=int, default=5,
-                        help='カメラモードの目標FPS')
     parser.add_argument('--viz', action='store_true',
                         help='ヒートマップ可視化を有効化')
     
@@ -383,7 +381,7 @@ def main():
         client.connect()
         
         if args.mode == 'camera':
-            process_camera(client, bbox=bbox, target_fps=args.fps, visualize=args.viz)
+            process_camera(client, bbox=bbox, visualize=args.viz)
         
         elif args.mode == 'video':
             if not args.input:
